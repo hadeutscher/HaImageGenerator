@@ -1,6 +1,6 @@
 use crate::{
     config::{Adapter, Recipe, identifier},
-    services::Services,
+    services::{GenerationCancelled, Services},
     storage::{Storage, Table},
 };
 use anyhow::{Context, Result, ensure};
@@ -250,6 +250,21 @@ impl JobManager {
         Ok(recipe)
     }
 
+    pub async fn free_memory(&self) -> Result<()> {
+        // Block prompt submissions while cancelling jobs and clearing ComfyUI.
+        let _submission = self.services.comfy_submission.lock().await;
+        for job in self
+            .jobs
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|job| !job.finished())
+        {
+            job.cancel.cancel();
+        }
+        self.services.interrupt_and_free_comfy_memory().await
+    }
+
     pub async fn generate(self: &Arc<Self>, recipe: Recipe, wait: bool) -> Result<Arc<Generation>> {
         let mut job = Generation::new();
         job.cancel = self.shutdown.child_token();
@@ -281,8 +296,7 @@ impl JobManager {
                 match result {
                     Ok(()) => status.state = "succeeded",
                     Err(error) => {
-                        status.state = if running.cancel.is_cancelled() && !manager.services.dirty()
-                        {
+                        status.state = if error.is::<GenerationCancelled>() {
                             "cancelled"
                         } else {
                             "failed"
@@ -306,11 +320,12 @@ impl JobManager {
         let services = &self.services;
         let _gpu = tokio::select! {
             biased;
-            _ = job.cancel.cancelled() => anyhow::bail!("Generation cancelled"),
+            _ = job.cancel.cancelled() => anyhow::bail!(GenerationCancelled),
             guard = services.gpu.lock() => guard,
         };
         job.status.lock().unwrap().state = "preparing";
         services.recover().await?;
+        ensure!(!job.cancel.is_cancelled(), GenerationCancelled);
         let baseline = services.prepare().await?;
         let result = self.render(job, recipe, baseline).await;
         job.status.lock().unwrap().state = "releasing";
@@ -324,14 +339,14 @@ impl JobManager {
         let spec = &settings.workflows[&recipe.workflow];
         let mut uploads = Vec::new();
         for id in &recipe.references {
-            ensure!(!job.cancel.is_cancelled(), "Generation cancelled");
+            ensure!(!job.cancel.is_cancelled(), GenerationCancelled);
             let (_, data) = self.storage.image(id)?;
             uploads.push(services.upload(data).await?);
         }
         job.status.lock().unwrap().state = "running";
         let deadline = Instant::now() + settings.generation_timeout;
         for &seed in &recipe.seeds {
-            ensure!(!job.cancel.is_cancelled(), "Generation cancelled");
+            ensure!(!job.cancel.is_cancelled(), GenerationCancelled);
             ensure!(Instant::now() < deadline, "Generation timed out");
             let graph = spec.render(
                 &self.templates[&recipe.workflow],
@@ -354,7 +369,7 @@ impl JobManager {
                 "The configured output nodes returned no images"
             );
             for descriptor in descriptors {
-                ensure!(!job.cancel.is_cancelled(), "Generation cancelled");
+                ensure!(!job.cancel.is_cancelled(), GenerationCancelled);
                 let data = services.image(descriptor).await?;
                 let storage = self.storage.clone();
                 let metadata = json!({"workflow": recipe.workflow, "seed": seed, "generation_id": job.id,

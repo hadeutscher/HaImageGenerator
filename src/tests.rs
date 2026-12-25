@@ -28,6 +28,7 @@ struct MockState {
     reject_free: bool,
     graphs: BTreeMap<String, serde_json::Value>,
     running: HashSet<String>,
+    pending: HashSet<String>,
     cancelled: HashSet<String>,
     events: Vec<String>,
 }
@@ -70,7 +71,21 @@ async fn upstream(State(mock): State<Arc<Mock>>, request: Request) -> Response {
         }
         (Method::GET, "/queue") => {
             let running: Vec<_> = state.running.iter().map(|id| json!([0, id])).collect();
-            Json(json!({"queue_running": running, "queue_pending": []})).into_response()
+            let pending: Vec<_> = state.pending.iter().map(|id| json!([0, id])).collect();
+            Json(json!({"queue_running": running, "queue_pending": pending})).into_response()
+        }
+        (Method::POST, "/queue") => {
+            assert_eq!(json_body(), json!({"clear": true}));
+            state.pending.clear();
+            state.events.push("comfy-clear".into());
+            StatusCode::OK.into_response()
+        }
+        (Method::POST, "/interrupt") => {
+            assert_eq!(json_body(), json!({}));
+            let running = std::mem::take(&mut state.running);
+            state.cancelled.extend(running);
+            state.events.push("comfy-interrupt".into());
+            StatusCode::OK.into_response()
         }
         (Method::POST, "/prompt") => {
             let id = (state.graphs.len() + 1).to_string();
@@ -178,6 +193,7 @@ impl Stack {
                 reject_free: false,
                 graphs: BTreeMap::new(),
                 running: HashSet::new(),
+                pending: HashSet::new(),
                 cancelled: HashSet::new(),
                 events: vec![],
             }),
@@ -457,7 +473,16 @@ async fn cancellation_drains_and_manual_unload_works_without_automation() {
     {
         let state = stack.mock.state.lock().unwrap();
         assert!(state.loaded);
-        assert_eq!(state.events, ["prompt-1", "cancel-1", "comfy-free"]);
+        assert_eq!(
+            state.events,
+            [
+                "prompt-1",
+                "cancel-1",
+                "comfy-clear",
+                "comfy-interrupt",
+                "comfy-free"
+            ]
+        );
     }
     stack.mock.state.lock().unwrap().reject_free = true;
     let failed = stack.tool("free_memory", json!({})).await;
@@ -562,7 +587,10 @@ async fn empty_registries_keep_memory_and_reference_tools_available() {
     );
     let release = stack.tool("free_memory", json!({})).await;
     assert_eq!(release["structuredContent"], json!({"status": "requested"}));
-    assert_eq!(stack.mock.state.lock().unwrap().events, ["comfy-free"]);
+    assert_eq!(
+        stack.mock.state.lock().unwrap().events,
+        ["comfy-clear", "comfy-interrupt", "comfy-free"]
+    );
 }
 
 #[tokio::test]
@@ -573,4 +601,61 @@ async fn generation_works_with_an_empty_lora_registry() {
         generation["structuredContent"]["state"], "succeeded",
         "{generation}"
     );
+}
+
+#[tokio::test]
+async fn free_memory_preempts_active_and_queued_jobs() {
+    let stack = Stack::new(false).await;
+    stack.mock.state.lock().unwrap().hold = true;
+    let running = stack
+        .tool(
+            "generate_image",
+            json!({
+                "prompt": "Sea", "count": 2, "wait": false
+            }),
+        )
+        .await;
+    let running_id = running["structuredContent"]["generation_id"]
+        .as_str()
+        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        while stack.mock.state.lock().unwrap().running.is_empty() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    {
+        let mut state = stack.mock.state.lock().unwrap();
+        state.pending.insert("external-pending".into());
+        state.running.insert("external-running".into());
+    }
+    let queued = stack
+        .tool(
+            "generate_image",
+            json!({"prompt": "Mountain", "wait": false}),
+        )
+        .await;
+    let queued_id = queued["structuredContent"]["generation_id"]
+        .as_str()
+        .unwrap();
+
+    let result = timeout(Duration::from_secs(2), stack.tool("free_memory", json!({})))
+        .await
+        .expect("free_memory waited for the running generation");
+    assert_eq!(result["structuredContent"], json!({"status": "requested"}));
+    assert_eq!(stack.terminal(running_id).await["state"], "cancelled");
+    assert_eq!(stack.terminal(queued_id).await["state"], "cancelled");
+    let state = stack.mock.state.lock().unwrap();
+    assert!(state.running.is_empty());
+    assert!(state.pending.is_empty());
+    assert!(state.cancelled.contains("external-running"));
+    assert_eq!(state.graphs.len(), 1);
+    let operations: Vec<_> = state
+        .events
+        .iter()
+        .filter(|event| event.starts_with("comfy-"))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(operations, ["comfy-clear", "comfy-interrupt", "comfy-free"]);
 }

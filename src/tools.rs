@@ -241,14 +241,12 @@ impl Tools {
     }
 
     #[tool(
-        description = "Ask ComfyUI to unload models and free cached memory. Return when ComfyUI accepts the request."
+        description = "Cancel all queued and running ComfyUI jobs, including jobs from other clients, then request model unload and memory release."
     )]
     async fn free_memory(&self) -> CallToolResult {
-        let services = &self.jobs.services;
-        let _gpu = services.gpu.lock().await;
         finish(
-            services
-                .free_comfy_memory()
+            self.jobs
+                .free_memory()
                 .await
                 .map(|_| CallToolResult::structured(json!({"status": "requested"}))),
         )

@@ -20,10 +20,22 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+#[derive(Debug)]
+pub struct GenerationCancelled;
+
+impl std::fmt::Display for GenerationCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Generation cancelled")
+    }
+}
+
+impl std::error::Error for GenerationCancelled {}
+
 pub struct Services {
     pub settings: Arc<Settings>,
     pub client: Client,
     pub gpu: Arc<Mutex<()>>,
+    pub comfy_submission: Mutex<()>,
     dirty: AtomicBool,
     marker: PathBuf,
 }
@@ -41,6 +53,7 @@ impl Services {
             settings,
             client,
             gpu: Arc::new(Mutex::new(())),
+            comfy_submission: Mutex::new(()),
             dirty: AtomicBool::new(dirty),
             marker,
         })
@@ -218,7 +231,7 @@ impl Services {
         Ok(())
     }
 
-    pub async fn free_comfy_memory(&self) -> Result<()> {
+    async fn free_comfy_memory(&self) -> Result<()> {
         tracing::info!("Requesting ComfyUI model unload and cache release");
         self.post(
             true,
@@ -227,6 +240,15 @@ impl Services {
         )
         .await?;
         Ok(())
+    }
+
+    pub async fn interrupt_and_free_comfy_memory(&self) -> Result<()> {
+        let clear = self.post(true, "/queue", json!({"clear": true})).await;
+        let interrupt = self.post(true, "/interrupt", json!({})).await;
+        let free = self.free_comfy_memory().await;
+        clear?;
+        interrupt?;
+        free
     }
 
     pub async fn recover(&self) -> Result<()> {
@@ -320,7 +342,6 @@ impl Services {
         cancellation: &CancellationToken,
         deadline: Instant,
     ) -> Result<(Value, String)> {
-        self.mark_busy(baseline).await?;
         let client_id = Uuid::new_v4().to_string();
         let requested = Uuid::new_v4().to_string();
         let started = Instant::now();
@@ -354,9 +375,16 @@ impl Services {
             })
         };
         let mut prompt_id = requested.clone();
+        let mut submitted = false;
         let execution = async {
-            let response: Value = self.post(true, "/prompt", json!({"prompt": graph, "client_id": client_id,
-                "prompt_id": requested})).await?.json().await?;
+            let response: Value = {
+                let _submission = self.comfy_submission.lock().await;
+                ensure!(!cancellation.is_cancelled(), GenerationCancelled);
+                self.mark_busy(baseline).await?;
+                submitted = true;
+                self.post(true, "/prompt", json!({"prompt": graph, "client_id": client_id,
+                    "prompt_id": requested})).await?.json().await?
+            };
             let id = response["prompt_id"].as_str().filter(|s| !s.is_empty() && s.len() <= 128
                 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
                 .context("ComfyUI returned an invalid prompt ID")?;
@@ -378,12 +406,13 @@ impl Services {
             };
             tokio::select! {
                 biased;
-                _ = cancellation.cancelled() => Err(anyhow!("Generation cancelled")),
+                _ = cancellation.cancelled() => Err(GenerationCancelled.into()),
                 outcome = tokio::time::timeout_at(deadline, wait) => outcome.context("ComfyUI execution timed out")?,
             }
         }.await;
         listener.abort();
-        if execution.is_err()
+        if submitted
+            && execution.is_err()
             && let Err(error) = self.cancel(&prompt_id).await
         {
             tracing::warn!(%error, %prompt_id, "ComfyUI cancellation failed");
