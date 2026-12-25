@@ -18,7 +18,7 @@ Use `--config <path>` to run with an existing config file. Relative workflow and
 
 ## Windows setup
 
-Use the Windows release binary and the NVIDIA driver with `nvidia-smi` available on PATH. Start your installed Ollama and ComfyUI Desktop, then verify their API addresses from PowerShell.
+Use the Windows release binary. Start your installed Ollama and ComfyUI Desktop, then verify their API addresses from PowerShell.
 
 ```powershell
 Invoke-RestMethod http://127.0.0.1:11434/api/version
@@ -29,14 +29,14 @@ nvidia-smi
 
 1. To enable generation, create `%APPDATA%\HaImage\workflows-local`. In ComfyUI, open your working MOSS-Image workflow, enable the API export option if necessary, and save it **in API format** as `moss-standard.json` in that directory. Keep your working model, encoder, VAE, sampler, and scheduler settings in the graph. The API export has node IDs as its top-level keys and a `class_type` and `inputs` for each node.
 2. Use `examples/moss.config.json` as the starting point for `%APPDATA%\HaImage\config.json`. Replace the example node IDs and keys with the ones in the export. The `model` slot points at a downstream input connected to the model, such as the sampler's `model` input.
-3. Set `minimum_free_mib` to the minimum your workflow needs before submission. The example uses 6144 MiB as a starting value. Keep `verify_gpu` enabled on the Windows host. Choose `gpu_index` for the device used by both services.
+3. Set `minimum_free_mib` to the minimum your workflow needs before submission. The example uses 6144 MiB as a starting value. Keep `verify_gpu` enabled for VRAM checks. HaImageGenerator uses ComfyUI’s primary device by default. Set `gpu_index` only to override it with a specific NVIDIA device index. That override requires `nvidia-smi` on PATH.
 4. Download the Windows archive from [GitHub Releases](https://github.com/hadeutscher/HaImageGenerator/releases), extract `haimage.exe` into this directory, and start it from PowerShell.
 
 ```powershell
 .\haimage.exe
 ```
 
-The default bind address is loopback and the default port is 8765. `GET /health` reports the process and workflow count. The MCP tool `get_gpu_status` queries the upstream services and NVIDIA memory. Use a single HaImageGenerator process with its own storage directory. For optional Task Scheduler startup, run PowerShell under the Windows account that owns the checkout and configure the action to run the full path to `Start-HaImage.ps1`. Keep Ollama and ComfyUI available on their configured ports.
+The default bind address is loopback and the default port is 8765. `GET /health` reports the process and workflow count. The MCP tool `get_gpu_status` queries the upstream services and the selected device’s memory. Use a single HaImageGenerator process with its own storage directory. For optional Task Scheduler startup, run PowerShell under the Windows account that owns the checkout and configure the action to run the full path to `Start-HaImage.ps1`. Keep Ollama and ComfyUI available on their configured ports.
 
 ## Connect Open WebUI
 
@@ -65,7 +65,7 @@ Automatic model unloading defaults to enabled. To keep both services' models loa
 
 The `free_memory` MCP tool cancels HaImageGenerator jobs, clears the entire ComfyUI queue, and interrupts active ComfyUI work, including jobs submitted by other clients. It then requests model unloading and cache release. It takes no arguments, works with either value of `unload_models`, and returns `requested` once ComfyUI accepts those requests. ComfyUI performs the release asynchronously.
 
-The proxy holds the same GPU lock as MCP generation for the full Ollama inference response. For normal tool calls the Ollama stream ends before Open WebUI executes the tool. When the tool returns, the next Ollama request can load the model on demand. Ollama's scheduler defers expiry while a runner has active references. The server verifies that `/api/ps` is empty and polls NVIDIA free memory before submitting prompts. It keeps ComfyUI loaded across an entire batch. After the queue drains it requests `/free` and waits for NVIDIA free memory to return near the measured baseline. That is a VRAM check. ComfyUI's `/free` endpoint queues the unload and offers no loaded-model inventory in this API. [Ollama scheduler](https://github.com/ollama/ollama/blob/main/server/sched.go) · [ComfyUI API](https://github.com/Comfy-Org/ComfyUI/blob/master/server.py)
+The proxy holds the same GPU lock as MCP generation for the full Ollama inference response. For normal tool calls the Ollama stream ends before Open WebUI executes the tool. When the tool returns, the next Ollama request can load the model on demand. Ollama's scheduler defers expiry while a runner has active references. The server verifies that `/api/ps` is empty and polls free memory on ComfyUI’s primary device before submitting prompts. It keeps ComfyUI loaded across an entire batch. After the queue drains it requests `/free` and waits for free memory to return near the measured baseline. That is a VRAM check. ComfyUI's `/free` endpoint queues the unload and offers no loaded-model inventory in this API. [Ollama scheduler](https://github.com/ollama/ollama/blob/main/server/sched.go) · [ComfyUI API](https://github.com/Comfy-Org/ComfyUI/blob/master/server.py)
 
 Keep GPU inference clients on the proxy and schedule ComfyUI submissions through this process for exclusive access. A direct Ollama request or manual ComfyUI submission bypasses coordination. If ComfyUI is already busy when generation begins, the request fails with a queue error. If cleanup is blocked, the server preserves a recovery marker and retries recovery before accepting the next GPU operation, including after a process restart.
 

@@ -312,7 +312,7 @@ pub struct Settings {
     pub retries: u32,
     #[serde(deserialize_with = "duration")]
     pub poll_interval: Duration,
-    pub gpu_index: u32,
+    pub gpu_index: Option<u32>,
     pub unload_models: bool,
     pub minimum_free_mib: u64,
     pub release_tolerance_mib: u64,
@@ -354,7 +354,7 @@ impl Default for Settings {
             recovery_timeout: Duration::from_secs(120),
             retries: 2,
             poll_interval: Duration::from_millis(500),
-            gpu_index: 0,
+            gpu_index: None,
             unload_models: true,
             minimum_free_mib: 6144,
             release_tolerance_mib: 384,

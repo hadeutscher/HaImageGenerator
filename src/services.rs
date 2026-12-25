@@ -31,6 +31,25 @@ impl std::fmt::Display for GenerationCancelled {
 
 impl std::error::Error for GenerationCancelled {}
 
+#[derive(serde::Serialize)]
+pub struct GpuMemory {
+    free_mib: u64,
+    total_mib: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct ComfyDevice {
+    name: String,
+    #[serde(rename = "type")]
+    kind: String,
+    vram_total: u64,
+    vram_free: u64,
+    #[serde(default)]
+    torch_vram_free: u64,
+}
+
 pub struct Services {
     pub settings: Arc<Settings>,
     pub client: Client,
@@ -150,14 +169,43 @@ impl Services {
         Ok(running.is_empty() && pending.is_empty())
     }
 
-    pub async fn memory(&self) -> Result<Option<(u64, u64)>> {
+    pub async fn memory(&self) -> Result<Option<GpuMemory>> {
         if !self.settings.verify_gpu {
             return Ok(None);
         }
+        if let Some(index) = self.settings.gpu_index {
+            return self.nvidia_memory(index).await.map(Some);
+        }
+
+        let stats = self.get(true, "/system_stats").await?;
+        let primary = stats["devices"]
+            .get(0)
+            .context("ComfyUI reported no primary device")?;
+        let device: ComfyDevice = serde_json::from_value(primary.clone())
+            .context("Invalid ComfyUI primary device statistics")?;
+        if device.kind == "cpu" {
+            return Ok(None);
+        }
+        const MIB: u64 = 1024 * 1024;
+        // On discrete devices ComfyUI counts reclaimable PyTorch cache as free.
+        // Exclude that cache to measure memory available to other GPU processes.
+        let free = if device.kind == "mps" {
+            device.vram_free
+        } else {
+            device.vram_free.saturating_sub(device.torch_vram_free)
+        };
+        Ok(Some(GpuMemory {
+            free_mib: free.min(device.vram_total) / MIB,
+            total_mib: device.vram_total / MIB,
+            device: Some(device.name),
+        }))
+    }
+
+    async fn nvidia_memory(&self, index: u32) -> Result<GpuMemory> {
         let mut command = Command::new("nvidia-smi");
         command.kill_on_drop(true).args([
             "-i",
-            &self.settings.gpu_index.to_string(),
+            &index.to_string(),
             "--query-gpu=memory.free,memory.total",
             "--format=csv,noheader,nounits",
         ]);
@@ -173,11 +221,20 @@ impl Services {
         let (free, total) = result
             .split_once(',')
             .context("Invalid nvidia-smi memory output")?;
-        Ok(Some((free.trim().parse()?, total.trim().parse()?)))
+        Ok(GpuMemory {
+            free_mib: free.trim().parse()?,
+            total_mib: total.trim().parse()?,
+            device: None,
+        })
     }
 
     async fn wait_memory(&self, required: u64) -> Result<Option<u64>> {
-        while let Some((free, total)) = self.memory().await? {
+        while let Some(GpuMemory {
+            free_mib: free,
+            total_mib: total,
+            ..
+        }) = self.memory().await?
+        {
             if free >= required {
                 tracing::info!(free_mib = free, total_mib = total, "GPU memory available");
                 return Ok(Some(free));

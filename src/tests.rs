@@ -69,6 +69,16 @@ async fn upstream(State(mock): State<Arc<Mock>>, request: Request) -> Response {
             state.loaded = false;
             Json(json!({"done": true})).into_response()
         }
+        (Method::GET, "/system_stats") => {
+            const MIB: u64 = 1024 * 1024;
+            Json(json!({"devices": [
+                {"name": "cuda:1 Test 12 GiB GPU", "type": "cuda", "index": 1,
+                 "vram_total": 12288 * MIB, "vram_free": 7500 * MIB, "torch_vram_free": 1000 * MIB},
+                {"name": "cuda:0 Test 6 GiB GPU", "type": "cuda", "index": 0,
+                 "vram_total": 6144 * MIB, "vram_free": 6029 * MIB, "torch_vram_free": 0},
+            ]}))
+            .into_response()
+        }
         (Method::GET, "/queue") => {
             let running: Vec<_> = state.running.iter().map(|id| json!([0, id])).collect();
             let pending: Vec<_> = state.pending.iter().map(|id| json!([0, id])).collect();
@@ -658,4 +668,25 @@ async fn free_memory_preempts_active_and_queued_jobs() {
         .map(String::as_str)
         .collect();
     assert_eq!(operations, ["comfy-clear", "comfy-interrupt", "comfy-free"]);
+}
+
+#[tokio::test]
+async fn gpu_status_and_generation_use_comfyui_primary_device() {
+    let stack = Stack::with_config(false, |config| {
+        config["verify_gpu"] = json!(true);
+        config["minimum_free_mib"] = json!(6400);
+    })
+    .await;
+    let status = stack.tool("get_gpu_status", json!({})).await;
+    assert_eq!(
+        status["structuredContent"]["memory"],
+        json!({
+            "device": "cuda:1 Test 12 GiB GPU", "free_mib": 6500, "total_mib": 12288,
+        })
+    );
+    let generation = stack.tool("generate_image", json!({"prompt": "Sea"})).await;
+    assert_eq!(
+        generation["structuredContent"]["state"], "succeeded",
+        "{generation}"
+    );
 }

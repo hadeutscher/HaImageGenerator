@@ -223,10 +223,7 @@ impl Tools {
             json!({"busy": services.gpu.try_lock().is_err(), "recovery_pending": services.dirty()});
         let (memory, models, queue) =
             tokio::join!(services.memory(), services.models(), services.idle());
-        let memory = memory.map(|value| match value {
-            Some((free, total)) => json!({"free_mib": free, "total_mib": total}),
-            None => Value::Null,
-        });
+        let memory = memory.map(|value| json!(value));
         for (field, result) in [
             ("memory", memory),
             ("ollama_models", models.map(|value| json!(value))),
