@@ -1,0 +1,22 @@
+{
+  "storage": "data",
+  "ollama_url": "http://127.0.0.1:11434",
+  "comfy_url": "http://127.0.0.1:8188",
+  "unload_models": true,
+  "minimum_free_mib": 6144,
+  "default_generate": "moss-standard",
+  "workflows": {
+    "moss-standard": {
+      "path": "workflows-local/moss-standard.json",
+      "model_family": "moss-image",
+      "capability": "generate",
+      "description": "Text-to-image using the locally exported MOSS-Image graph.",
+      "prompt": {"node": "PROMPT_NODE", "key": "text"},
+      "seed": {"node": "SEED_NODE", "key": "seed"},
+      "width": {"node": "SIZE_NODE", "key": "width"},
+      "height": {"node": "SIZE_NODE", "key": "height"},
+      "model": {"node": "SAMPLER_MODEL_NODE", "key": "model"},
+      "output_nodes": ["SAVE_NODE"]
+    }
+  }
+}
